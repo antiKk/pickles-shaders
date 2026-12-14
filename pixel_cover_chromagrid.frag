@@ -1,11 +1,12 @@
 
 // Name: Pixel Cover ChromaGrid
 // Author: antiKk
-// Version: 2
+// Version: 3
+// SPDX-License-Identifier: GPL-3.0-or-later
 //
 // Single-pass combination of:
-//   - Pixel Cover Interpolation (v3)
-//   - ChromaGrid (v2)
+//   - Pixel Cover Interpolation (v4)
+//   - ChromaGrid (v3)
 //
 // Pixel Cover Interpolation:
 // Uses pixel coverage to reduce uneven pixel widths when scaling
@@ -13,11 +14,13 @@
 // to blend neighbouring texels.
 //
 // ChromaGrid:
-// Similar goal to the RetroArch 'lcd3x' shader by Gigaherz
-// Uses a scanline alignment akin to the LCD1x shader
-// RGB subpixels centred within each native pixel
-// Native-resolution pixel snapping for sharp scaling
-// Optimised native-coordinate reuse and RGB wave generation
+// Based on the RetroArch 'lcd3x' shader by Gigaherz (public domain),
+// with the scanline alignment from 'lcd1x' by jdgleaver (GPL v2 or later)
+//
+// Modified by antiKk, 2026:
+//   - RGB subpixels centred within each native pixel
+//   - Pixel Cover Interpolation in place of direct sampling
+//   - Native-coordinate reuse and simplified RGB wave generation
 //
 // REQUIRES LINEAR texture filtering.
 
@@ -39,61 +42,55 @@ void main() {
     // 1. Pixel Cover interpolation
     // -------------------------------------------------
 
-    vec2 n = max(u_native_resolution, vec2(1.0));
-    vec2 out_res = max(u_resolution, vec2(1.0));
+    highp vec2 native  = max(u_native_resolution, vec2(1.0));
+    highp vec2 out_res = max(u_resolution, vec2(1.0));
 
     // Box width in source texels, per axis.
     // min() keeps downscaling safe (falls back to bilinear).
-    vec2 d = min(mix(n / out_res, vec2(1.0), softness), vec2(1.0));
+    highp vec2 d = min(mix(native / out_res, vec2(1.0), softness), vec2(1.0));
 
-    vec2 p = v_uv * n;
-    vec2 a = p - 0.5 * d;
-    vec2 k = floor(p + 0.5 * d);
+    highp vec2 t = v_uv * native;       // sample centre in texel space
+    highp vec2 k = floor(t + 0.5 * d);  // texel boundary the box crosses
 
-    // Fraction of the box covered by the previous texel.
-    vec2 wl = clamp((k - a) / d, 0.0, 1.0);
+    // Fraction of the box covered by the previous texel
+    // (0 if the box does not cross a boundary).
+    highp vec2 wl = clamp((k - t) / d + 0.5, 0.0, 1.0);
 
     // Reshape the transition.
 #ifdef USE_QUINTIC
-    vec2 s = wl * wl * wl * (wl * (wl * 6.0 - 15.0) + 10.0);
+    highp vec2 s = wl * wl * wl * (wl * (wl * 6.0 - 15.0) + 10.0);
 #else
-    vec2 s = wl * wl * (3.0 - 2.0 * wl);
+    highp vec2 s = wl * wl * (3.0 - 2.0 * wl);
 #endif
     wl = mix(wl, s, shape);
 
-    vec2 half_px = 0.5 / n;
-    vec2 uv = clamp(
-        (k + 0.5 - wl) / n,
-        half_px,
-        1.0 - half_px
-    );
+    // Clamp to the outer texel centres in texel space, then normalise once.
+    highp vec2 p = clamp(k + 0.5 - wl, vec2(0.5), native - 0.5);
 
-    vec3 colour = texture2D(u_tex, uv).rgb;
+    vec3 colour = texture2D(u_tex, p / native).rgb;
 
     // -------------------------------------------------
-    // 2. ChromaGrid V2
+    // 2. ChromaGrid
     // -------------------------------------------------
 
-    const float TAU = 6.283185307179586;
-    const vec2 SUBPIXEL_RG = vec2(1.0 / 6.0, 0.5);
+    const highp float TAU = 6.283185307179586;
+    const highp vec3 PHASE = vec3(1.0 / 6.0, 0.5, 0.0);
 
     // Reuse native coordinates from Pixel Cover.
-    vec2 f = fract(p);
+    highp vec2 f = fract(t);
 
-    // Vertical scanline modulation.
-    float yfactor =
-        (brighten_scanlines + sin(TAU * (f.y - 0.25))) /
-        (brighten_scanlines + 1.0);
+    // Red and green subpixel waves in xy, scanline wave in z.
+    // The scanline uses sin(TAU * (y - 0.25)) == -cos(TAU * y).
+    highp vec3 c = cos(TAU * (f.xxy - PHASE));
 
-    // Calculate two RGB waveforms and reconstruct the third.
-    vec2 rg = cos(TAU * (f.x - SUBPIXEL_RG));
-    vec3 wave = vec3(rg, -(rg.x + rg.y));
+    // The three subpixel waves sum to zero, so blue comes from the other two.
+    vec3 wave = vec3(c.xy, -(c.x + c.y));
 
-    // Horizontal subpixel modulation.
-    vec3 xfactors =
-        (brighten_lcd + wave) /
-        (brighten_lcd + 1.0);
+    // Scanline and subpixel modulation, sharing a single normalisation.
+    vec3 grid =
+        (brighten_scanlines - c.z) * (brighten_lcd + wave) /
+        ((brighten_scanlines + 1.0) * (brighten_lcd + 1.0));
 
-    gl_FragColor = vec4(yfactor * xfactors * colour, 1.0);
+    gl_FragColor = vec4(grid * colour, 1.0);
 }
 
